@@ -311,6 +311,7 @@ function parseTestResults(jsonData) {
         name: jsonData.name || 'Job',
         status: jsonData.status,
         duration: jsonData.duration || 0,
+        jobLevel: true,
       };
       if (jsonData.info) test.info = jsonData.info;
       if (jsonData.links && jsonData.links.length > 0) test.links = jsonData.links;
@@ -370,6 +371,7 @@ function parseTestResults(jsonData) {
         name: jsonData.name || 'Job',
         status: jsonData.status,
         duration: jsonData.duration || 0,
+        jobLevel: true,
       };
       if (jsonData.info) test.info = jsonData.info;
       if (jsonData.links && jsonData.links.length > 0) test.links = jsonData.links;
@@ -384,6 +386,7 @@ function parseTestResults(jsonData) {
         status: jsonData.status,
         duration: jsonData.duration || 0,
         info: jsonData.info,
+        jobLevel: true,
       };
       if (jsonData.links && jsonData.links.length > 0) test.links = jsonData.links;
       applyExtToTest(test, jsonData.ext);
@@ -528,6 +531,27 @@ function childReportUrlsForFailedJobs(topLevelUrl, jsonData) {
 }
 
 /**
+ * Return the per-job report URL for every job in a workflow-index, regardless of status.
+ * Used by --report N to let the user pick any concrete job from a workflow-index URL.
+ */
+function allChildReportUrls(topLevelUrl, jsonData) {
+  const jobs = (jsonData && Array.isArray(jsonData.results)) ? jsonData.results : [];
+  return jobs.map(j => topLevelUrl.replace(/&name_1=[^&]*/, '') + `&name_1=${encodeURIComponent(j.name)}`);
+}
+
+/**
+ * Return true when a URL is a concrete job report (name_1 present, or name_0 is not a
+ * workflow-level aggregator). Workflow-index URLs (name_0=PR|MasterCI|REF|master with no
+ * name_1) return false so they can be filtered out before --report N selection.
+ */
+function isConcreteJobUrl(u) {
+  const m = u.match(/[?&]name_0=([^&]+)/);
+  if (!m) return true;
+  const name0 = decodeURIComponent(m[1]);
+  return !/^(PR|MasterCI|REF|master)$/i.test(name0) || /[?&]name_1=/.test(u);
+}
+
+/**
  * Render a set of report URLs as a multi-report summary (one row per report, failures under each).
  * Shared by the GitHub-PR path and the direct top-level-index path.
  */
@@ -627,7 +651,7 @@ async function renderMultiReport(ciUrls, options) {
     // the sole report (otherwise skip it to avoid duplicating the nested job reports).
     if (failed.length > 0 && options.failedOnly && (!result.isPRLevel || onlyPRLevel)) {
       for (const test of failed) {
-        console.log(`      ❌ FAIL: ${test.name}`);
+        console.log(test.jobLevel ? `      ⚙️ JOB: ${test.name}` : `      ❌ FAIL: ${test.name}`);
         if (test.labels && test.labels.length > 0) {
           console.log(`         🏷️  labels: ${test.labels.join(', ')}`);
         }
@@ -701,12 +725,7 @@ async function fetchReport(inputUrl, options = {}) {
       // Remove workflow-index entries (name_0=PR|MasterCI|REF|master with no name_1) so that
       // --report N and the displayed numbering only count concrete job reports, not the
       // top-level aggregation URL that would be mishandled as a concrete job when selected.
-      const concreteUrls = ciUrls.filter(u => {
-        const m = u.match(/[?&]name_0=([^&]+)/);
-        if (!m) return true;
-        const name0 = decodeURIComponent(m[1]);
-        return !/^(PR|MasterCI|REF|master)$/i.test(name0) || /[?&]name_1=/.test(u);
-      });
+      const concreteUrls = ciUrls.filter(isConcreteJobUrl);
       if (concreteUrls.length > 0) ciUrls.splice(0, ciUrls.length, ...concreteUrls);
 
       console.log(`Found ${ciUrls.length} CI report(s)\n`);
@@ -771,8 +790,22 @@ async function fetchReport(inputUrl, options = {}) {
       // JOB (e.g. name_0=Stateless tests (...)) — those must stay on the single-report path below,
       // so gate on the workflow name, not merely nameParams.length.
       const isWorkflowIndex = /^(PR|MasterCI|REF|master)$/i.test(nameParams[0]);
-      if (isWorkflowIndex && nameParams.length === 1 && !options.isSingleReport && !options.reportIndex) {
+      if (isWorkflowIndex && nameParams.length === 1 && !options.isSingleReport) {
         const topJson = JSON.parse(await fetchUrl(jsonUrl, options.credentials));
+
+        if (options.reportIndex) {
+          // --report N on a workflow-index URL: expand all child job URLs, filter to concrete
+          // ones (same guard as the GitHub PR branch), and select the Nth entry.
+          const concreteChildren = allChildReportUrls(inputUrl, topJson).filter(isConcreteJobUrl);
+          const idx = parseInt(options.reportIndex) - 1;
+          if (idx < 0 || idx >= concreteChildren.length) {
+            throw new Error(`Invalid report index. Choose 1-${concreteChildren.length}`);
+          }
+          console.log(`Found ${concreteChildren.length} CI report(s)\n`);
+          console.log(`Fetching report #${options.reportIndex}...\n`);
+          return await fetchReport(concreteChildren[idx], { ...options, reportIndex: undefined });
+        }
+
         const childUrls = childReportUrlsForFailedJobs(inputUrl, topJson);
         if (options.downloadLogs) {
           const failedNames = (topJson.results || []).filter(j => isFailureStatus(j.status)).map(j => j.name);
@@ -887,7 +920,7 @@ async function fetchReport(inputUrl, options = {}) {
     if (failed.length > 0) {
       console.log('--- Failures ---');
       for (const test of failed) {
-        console.log(`❌ FAIL  ${test.name}  (${test.duration}s)`);
+        console.log(test.jobLevel ? `⚙️ JOB  ${test.name}  (${test.duration}s)` : `❌ FAIL  ${test.name}  (${test.duration}s)`);
         if (test.labels && test.labels.length > 0) {
           console.log(`   🏷️  labels: ${test.labels.join(', ')}`);
         }
